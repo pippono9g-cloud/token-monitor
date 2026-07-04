@@ -195,8 +195,13 @@ function renderUsage() {
   dailyBar.style.width = `${displaySessionPercent}%`;
   weeklyBar.style.width = `${displayWeeklyPercent}%`;
   sessionBar.style.width = `${displaySessionPercent}%`;
-  sessionPercent.textContent = `${Math.round(displaySessionPercent)}% used`;
-  weeklyPercentLabel.textContent = `${Math.round(displayWeeklyPercent)}% used`;
+  if (mirror.enabled && mirror.hasRateLimits === false && (mirror.totalTokens || mirror.lastTokens)) {
+    sessionPercent.textContent = formatTokenShort(mirror.lastTokens) + " last";
+    weeklyPercentLabel.textContent = formatTokenShort(mirror.totalTokens) + " total";
+  } else {
+    sessionPercent.textContent = `${Math.round(displaySessionPercent)}% used`;
+    weeklyPercentLabel.textContent = `${Math.round(displayWeeklyPercent)}% used`;
+  }
   weeklyResetLabel.textContent = mirror.enabled ? `Resets ${mirror.weeklyReset}` : `Resets ${formatResetTime(nextWeeklyReset)}`;
   sessionResetText.textContent = sessionTokens ? `Started ${sessionStartedAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "Starts when a message is sent";
   usageTooltip.innerHTML = "";
@@ -321,6 +326,13 @@ function applyClaudeAppUsage(usage) {
 
 window.applyClaudeAppUsage = applyClaudeAppUsage;
 
+function formatTokenShort(n) {
+  if (!n) return "0";
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
+  if (n >= 1_000) return Math.round(n / 1_000) + "K";
+  return String(n);
+}
+
 function applyCodexUsage(usage) {
   mirror = {
     enabled: true,
@@ -329,6 +341,9 @@ function applyCodexUsage(usage) {
     weeklyReset: usage.weeklyReset || mirror.weeklyReset || "",
     sessionReset: usage.sessionReset || "",
     updatedAt: new Date().toISOString(),
+    hasRateLimits: usage.hasRateLimits !== false,
+    totalTokens: Number(usage.totalTokens) || 0,
+    lastTokens: Number(usage.lastTokens) || 0,
   };
 
   localStorage.setItem(mirrorKey, JSON.stringify(mirror));

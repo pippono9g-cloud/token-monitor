@@ -21,6 +21,9 @@
 @property(nonatomic, assign) double codexWeeklyPercent;
 @property(nonatomic, copy) NSString *codexSessionResetText;
 @property(nonatomic, copy) NSString *codexWeeklyResetText;
+@property(nonatomic, assign) NSInteger codexTotalTokens;
+@property(nonatomic, assign) NSInteger codexLastTokens;
+@property(nonatomic, assign) BOOL codexHasRateLimits;
 @end
 
 @implementation AppDelegate
@@ -105,14 +108,23 @@
     [menu addItem:[NSMenuItem separatorItem]];
   }
   if (self.codexHasUsage) {
-    NSString *s = [NSString stringWithFormat:@"Codex 5h   %.0f%%   ·  %@",
-                   self.codexSessionPercent,
-                   self.codexSessionResetText.length ? self.codexSessionResetText : @"Reset in 00:00"];
-    NSString *w = [NSString stringWithFormat:@"Codex 7d   %.0f%%   ·  Reset %@",
-                   self.codexWeeklyPercent,
-                   self.codexWeeklyResetText.length ? self.codexWeeklyResetText : @"—"];
-    [menu addItemWithTitle:s action:nil keyEquivalent:@""].enabled = NO;
-    [menu addItemWithTitle:w action:nil keyEquivalent:@""].enabled = NO;
+    if (self.codexHasRateLimits) {
+      NSString *s = [NSString stringWithFormat:@"Codex 5h   %.0f%%   ·  %@",
+                     self.codexSessionPercent,
+                     self.codexSessionResetText.length ? self.codexSessionResetText : @"Reset in 00:00"];
+      NSString *w = [NSString stringWithFormat:@"Codex 7d   %.0f%%   ·  Reset %@",
+                     self.codexWeeklyPercent,
+                     self.codexWeeklyResetText.length ? self.codexWeeklyResetText : @"—"];
+      [menu addItemWithTitle:s action:nil keyEquivalent:@""].enabled = NO;
+      [menu addItemWithTitle:w action:nil keyEquivalent:@""].enabled = NO;
+    } else {
+      NSString *s = [NSString stringWithFormat:@"Codex last   %@ tokens",
+                     [self formatTokenCount:self.codexLastTokens]];
+      NSString *w = [NSString stringWithFormat:@"Codex total  %@ tokens",
+                     [self formatTokenCount:self.codexTotalTokens]];
+      [menu addItemWithTitle:s action:nil keyEquivalent:@""].enabled = NO;
+      [menu addItemWithTitle:w action:nil keyEquivalent:@""].enabled = NO;
+    }
   }
   if (!self.hasUsage && !self.codexHasUsage) {
     [menu addItemWithTitle:@"กำลังโหลด…" action:nil keyEquivalent:@""].enabled = NO;
@@ -259,9 +271,25 @@
   // Schedule auto-refresh every 3 minutes.
   [NSTimer scheduledTimerWithTimeInterval:3 * 60
                                    target:self
-                                 selector:@selector(readCodexUsageFromLogs)
+                                 selector:@selector(autoRefreshUsage)
                                  userInfo:nil
                                   repeats:YES];
+}
+
+// Periodic auto-refresh: Codex always; Claude only through the API token path so a
+// missing login can't pop the web-login window every cycle.
+- (void)autoRefreshUsage {
+  [self readCodexUsageFromLogs];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *token = [self freshOAuthToken];
+    if (token.length > 0) [self fetchUsageWithToken:token];
+  });
+}
+
+- (NSString *)formatTokenCount:(NSInteger)tokens {
+  if (tokens >= 1000000) return [NSString stringWithFormat:@"%.1fM", tokens / 1000000.0];
+  if (tokens >= 1000)    return [NSString stringWithFormat:@"%.0fK", tokens / 1000.0];
+  return [NSString stringWithFormat:@"%ld", (long)tokens];
 }
 
 - (void)readCodexUsageFromLogs {
@@ -269,6 +297,7 @@
     NSString *script =
       @"import json, pathlib, time, datetime\n"
        "latest=None\n"
+       "latest_with_limits=None\n"
        "root=pathlib.Path.home()/'.codex'/'sessions'\n"
        "for p in root.rglob('*.jsonl'):\n"
        "    try:\n"
@@ -282,15 +311,24 @@
        "                ts=obj.get('timestamp','')\n"
        "                if latest is None or ts > latest[0]:\n"
        "                    latest=(ts,obj)\n"
+       "                rl=obj['payload'].get('rate_limits') or {}\n"
+       "                if rl.get('primary') is not None or rl.get('secondary') is not None:\n"
+       "                    if latest_with_limits is None or ts > latest_with_limits[0]:\n"
+       "                        latest_with_limits=(ts,obj)\n"
        "    except Exception:\n"
        "        pass\n"
-       "if latest is None:\n"
+       "if latest_with_limits is None and latest is None:\n"
        "    raise SystemExit('no Codex token_count events found')\n"
-       "ts,obj=latest\n"
+       "ts,obj=(latest_with_limits or latest)\n"
        "payload=obj['payload']\n"
        "rl=payload.get('rate_limits') or {}\n"
-       "primary=rl.get('primary') or {}\n"
-       "secondary=rl.get('secondary') or {}\n"
+       "primary_raw=rl.get('primary')\n"
+       "secondary_raw=rl.get('secondary')\n"
+       "primary=primary_raw or {}\n"
+       "secondary=secondary_raw or {}\n"
+       "info=payload.get('info') or {}\n"
+       "ttu=info.get('total_token_usage') or {}\n"
+       "ltu=info.get('last_token_usage') or {}\n"
        "def weekday_time(epoch):\n"
        "    if not epoch: return ''\n"
        "    return datetime.datetime.fromtimestamp(epoch).strftime('%a %-I:%M %p')\n"
@@ -300,13 +338,25 @@
        "    h=seconds//3600\n"
        "    m=(seconds-h*3600)//60\n"
        "    return f'Reset in {h:02d}:{m:02d}'\n"
+       "session_resets_at=primary.get('resets_at')\n"
+       "session_pct=float(primary.get('used_percent') or 0)\n"
+       "if session_resets_at and float(session_resets_at)<time.time():\n"
+       "    session_pct=0.0\n"
+       "weekly_resets_at=secondary.get('resets_at')\n"
+       "weekly_pct=float(secondary.get('used_percent') or 0)\n"
+       "if weekly_resets_at and float(weekly_resets_at)<time.time():\n"
+       "    weekly_pct=0.0\n"
+       "    weekly_resets_at=None\n"
        "out={\n"
-       "  'sessionPercent': float(primary.get('used_percent') or 0),\n"
-       "  'weeklyPercent': float(secondary.get('used_percent') or 0),\n"
-       "  'sessionReset': reset_in(primary.get('resets_at')),\n"
-       "  'weeklyReset': weekday_time(secondary.get('resets_at')),\n"
+       "  'sessionPercent': session_pct,\n"
+       "  'weeklyPercent': weekly_pct,\n"
+       "  'sessionReset': reset_in(session_resets_at),\n"
+       "  'weeklyReset': weekday_time(weekly_resets_at),\n"
        "  'planType': (rl.get('plan_type') or 'codex').title(),\n"
        "  'timestamp': ts,\n"
+       "  'totalTokens': int(ttu.get('total_tokens') or 0),\n"
+       "  'lastTokens': int(ltu.get('total_tokens') or 0),\n"
+       "  'hasRateLimits': primary_raw is not None or secondary_raw is not None,\n"
        "}\n"
        "print(json.dumps(out))\n";
 
@@ -340,21 +390,30 @@
       });
       return;
     }
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:usage options:0 error:nil];
     dispatch_async(dispatch_get_main_queue(), ^{
       self.codexHasUsage = YES;
       self.codexSessionPercent = [usage[@"sessionPercent"] doubleValue];
       self.codexWeeklyPercent = [usage[@"weeklyPercent"] doubleValue];
       self.codexSessionResetText = usage[@"sessionReset"] ?: @"";
       self.codexWeeklyResetText = usage[@"weeklyReset"] ?: @"";
+      self.codexTotalTokens = [usage[@"totalTokens"] integerValue];
+      self.codexLastTokens = [usage[@"lastTokens"] integerValue];
+      self.codexHasRateLimits = [usage[@"hasRateLimits"] boolValue];
       self.codexLogConnected = YES;
       [self updateStatusIconWithClaudeSession:self.sessionPercent
                                  claudeWeekly:self.weeklyPercent
                                  codexSession:self.codexSessionPercent
                                   codexWeekly:self.codexWeeklyPercent];
-      self.statusItem.button.toolTip = [NSString stringWithFormat:@"Claude 5h %.1f%% · 7d %.1f%%\nCodex 5h %.1f%% · 7d %.1f%%\n100%% = limit reached",
-                                        self.sessionPercent, self.weeklyPercent,
-                                        self.codexSessionPercent, self.codexWeeklyPercent];
+      if (self.codexHasRateLimits) {
+        self.statusItem.button.toolTip = [NSString stringWithFormat:@"Claude 5h %.1f%% · 7d %.1f%%\nCodex 5h %.1f%% · 7d %.1f%%\n100%% = limit reached",
+                                          self.sessionPercent, self.weeklyPercent,
+                                          self.codexSessionPercent, self.codexWeeklyPercent];
+      } else {
+        self.statusItem.button.toolTip = [NSString stringWithFormat:@"Claude 5h %.1f%% · 7d %.1f%%\nCodex last %@ · total %@",
+                                          self.sessionPercent, self.weeklyPercent,
+                                          [self formatTokenCount:self.codexLastTokens],
+                                          [self formatTokenCount:self.codexTotalTokens]];
+      }
     });
   });
 }
@@ -923,15 +982,31 @@
                                  claudeWeekly:self.weeklyPercent
                                  codexSession:self.codexSessionPercent
                                   codexWeekly:self.codexWeeklyPercent];
-      self.statusItem.button.toolTip = [NSString stringWithFormat:@"Claude 5h %.1f%% · %@\nClaude 7d %.1f%% · Reset %@\nCodex 5h %.1f%% · %@\nCodex 7d %.1f%% · Reset %@\n100%% = limit reached",
-                                        self.sessionPercent,
-                                        sessionResetDisplay.length ? sessionResetDisplay : @"Reset in 00:00",
-                                        self.weeklyPercent,
-                                        weeklyReset.length ? weeklyReset : @"—",
-                                        self.codexSessionPercent,
-                                        self.codexSessionResetText.length ? self.codexSessionResetText : @"Reset in 00:00",
-                                        self.codexWeeklyPercent,
-                                        self.codexWeeklyResetText.length ? self.codexWeeklyResetText : @"—"];
+      if (self.codexHasRateLimits) {
+        self.statusItem.button.toolTip = [NSString stringWithFormat:@"Claude 5h %.1f%% · %@\nClaude 7d %.1f%% · Reset %@\nCodex 5h %.1f%% · %@\nCodex 7d %.1f%% · Reset %@\n100%% = limit reached",
+                                          self.sessionPercent,
+                                          sessionResetDisplay.length ? sessionResetDisplay : @"Reset in 00:00",
+                                          self.weeklyPercent,
+                                          weeklyReset.length ? weeklyReset : @"—",
+                                          self.codexSessionPercent,
+                                          self.codexSessionResetText.length ? self.codexSessionResetText : @"Reset in 00:00",
+                                          self.codexWeeklyPercent,
+                                          self.codexWeeklyResetText.length ? self.codexWeeklyResetText : @"—"];
+      } else if (self.codexHasUsage) {
+        self.statusItem.button.toolTip = [NSString stringWithFormat:@"Claude 5h %.1f%% · %@\nClaude 7d %.1f%% · Reset %@\nCodex last %@ · total %@",
+                                          self.sessionPercent,
+                                          sessionResetDisplay.length ? sessionResetDisplay : @"Reset in 00:00",
+                                          self.weeklyPercent,
+                                          weeklyReset.length ? weeklyReset : @"—",
+                                          [self formatTokenCount:self.codexLastTokens],
+                                          [self formatTokenCount:self.codexTotalTokens]];
+      } else {
+        self.statusItem.button.toolTip = [NSString stringWithFormat:@"Claude 5h %.1f%% · %@\nClaude 7d %.1f%% · Reset %@",
+                                          self.sessionPercent,
+                                          sessionResetDisplay.length ? sessionResetDisplay : @"Reset in 00:00",
+                                          self.weeklyPercent,
+                                          weeklyReset.length ? weeklyReset : @"—"];
+      }
     });
   }];
 }
