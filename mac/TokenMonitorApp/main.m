@@ -23,6 +23,8 @@ typedef NS_ENUM(NSInteger, ClaudeTokenSource) {
 @property(nonatomic, assign) BOOL claudeWebConnected;
 // Last failure reason, shown in the menu so the dot isn't the only signal.
 @property(nonatomic, copy) NSString *claudeStatusMessage;
+// Why the last token refresh failed (HTTP code + server error, or a storage problem).
+@property(nonatomic, copy) NSString *claudeRefreshDiag;
 // YES once the server has rejected the pasted token. It is then skipped for the rest
 // of this run so the app stops spending a doomed round-trip on it every cycle.
 // Cleared only when the user edits the token from the menu.
@@ -116,6 +118,7 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
   self.claudeFailureStreak = 0;
   self.claudeRetryNotBefore = nil;
   self.claudeStatusMessage = nil;
+  self.claudeRefreshDiag = nil;
   self.claudeLastSuccessAt = [NSDate date];
 }
 
@@ -431,7 +434,7 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
       [self fetchUsageWithToken:token source:source];
     } else {
       dispatch_async(dispatch_get_main_queue(), ^{
-        [self noteClaudeFailure:@"ไม่มี token ที่ใช้ได้ (หมดอายุหรือยังไม่ล็อกอิน) — รัน  claude auth login"
+        [self noteClaudeFailure:[self withRefreshDiag:@"ไม่มี token ที่ใช้ได้ (หมดอายุหรือยังไม่ล็อกอิน) — รัน  claude auth login"]
                      retryAfter:0];
       });
     }
@@ -643,20 +646,84 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
   return [j isKindOfClass:[NSDictionary class]] ? j : nil;
 }
 
-// The claudeAiOauth sub-dict. Token carries the user:profile scope the usage endpoint needs.
-- (NSDictionary *)claudeCredentials {
-  NSDictionary *o = [self keychainBlob][@"claudeAiOauth"];
-  return [o isKindOfClass:[NSDictionary class]] ? o : nil;
+// Runs /usr/bin/security and returns stdout. *status gets the exit code (-1 if it never ran).
+- (NSData *)runSecurity:(NSArray<NSString *> *)args status:(int *)status {
+  NSTask *t = [[NSTask alloc] init];
+  t.launchPath = @"/usr/bin/security";
+  t.arguments = args;
+  NSPipe *out = [NSPipe pipe];
+  t.standardOutput = out;
+  t.standardError = [NSPipe pipe];
+  @try { [t launch]; } @catch (NSException *e) { if (status) *status = -1; return nil; }
+  NSData *d = [[out fileHandleForReading] readDataToEndOfFile];
+  [t waitUntilExit];
+  if (status) *status = t.terminationStatus;
+  return d;
 }
 
-// Refreshes the access token via the OAuth refresh-token grant, then writes the rotated
-// credentials back to the keychain so Claude Code keeps working with the same token.
+// The app's own copy of the rotated login, in a keychain item this app created itself
+// (so reading and updating it never raises a prompt, unlike Claude Code's item).
+//
+// Why it exists: the refresh_token is single-use. Once the server has answered a
+// refresh, the refresh_token still sitting in Claude Code's keychain item is dead. If
+// writing the new pair back to that item then fails (ACL, locked keychain, a prompt
+// nobody saw), the only live copy is the one in memory, and the next restart finds a
+// dead login — the login "expires" and only `claude auth login` brings it back. Keeping
+// our own copy means a failed write-back no longer loses the rotated tokens.
+static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
+
+- (NSDictionary *)ownCredentials {
+  int st = -1;
+  NSData *d = [self runSecurity:@[@"find-generic-password", @"-s", kOwnCredService, @"-w"] status:&st];
+  if (st != 0 || d.length == 0) return nil;
+  NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+  return [j isKindOfClass:[NSDictionary class]] ? j : nil;
+}
+
+- (BOOL)saveOwnCredentials:(NSDictionary *)oauth {
+  NSData *d = [NSJSONSerialization dataWithJSONObject:oauth options:0 error:nil];
+  if (!d) return NO;
+  NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+  int st = -1;
+  [self runSecurity:@[@"add-generic-password", @"-U", @"-s", kOwnCredService,
+                      @"-a", NSUserName(), @"-w", s] status:&st];
+  return st == 0;
+}
+
+// Last reason a refresh failed, so the menu can say more than "refresh ไม่สำเร็จ".
+// Set from background threads; always assigned on the main queue.
+- (void)setRefreshDiag:(NSString *)diag {
+  dispatch_async(dispatch_get_main_queue(), ^{ self.claudeRefreshDiag = diag; });
+}
+
+- (NSString *)withRefreshDiag:(NSString *)message {
+  return self.claudeRefreshDiag.length
+      ? [message stringByAppendingFormat:@" [%@]", self.claudeRefreshDiag] : message;
+}
+
+// The claudeAiOauth sub-dict. Token carries the user:profile scope the usage endpoint needs.
+// Two copies can exist — Claude Code's keychain item and the app's own — and the one that
+// expires later is the one that was refreshed or logged in most recently, so use that.
+- (NSDictionary *)claudeCredentials {
+  NSDictionary *kc = [self keychainBlob][@"claudeAiOauth"];
+  if (![kc isKindOfClass:[NSDictionary class]]) kc = nil;
+  NSDictionary *own = [self ownCredentials];
+  if (!own) return kc;
+  if (!kc) return own;
+  return [own[@"expiresAt"] doubleValue] > [kc[@"expiresAt"] doubleValue] ? own : kc;
+}
+
+// Refreshes the access token via the OAuth refresh-token grant, then stores the rotated
+// credentials: first in the app's own keychain item (so they cannot be lost), then back
+// in Claude Code's item so the CLI keeps working with the same login.
 // Returns the new access token, or @"" on failure. Background-only (blocks).
 - (NSString *)refreshAccessTokenWritingBack {
-  NSMutableDictionary *blob = [[self keychainBlob] mutableCopy];
-  NSMutableDictionary *oauth = [blob[@"claudeAiOauth"] mutableCopy];
+  NSMutableDictionary *oauth = [[self claudeCredentials] mutableCopy];
   NSString *rt = oauth[@"refreshToken"];
-  if (![rt isKindOfClass:[NSString class]] || rt.length == 0) return @"";
+  if (![rt isKindOfClass:[NSString class]] || rt.length == 0) {
+    [self setRefreshDiag:@"ไม่มี refresh token"];
+    return @"";
+  }
 
   NSDictionary *payload = @{@"grant_type": @"refresh_token",
                             @"refresh_token": rt,
@@ -679,27 +746,47 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
   }] resume];
   dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)));
 
-  if (code != 200 || respData.length == 0) return @"";
-  NSDictionary *data = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+  NSDictionary *data = respData.length
+      ? [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil] : nil;
+  if (![data isKindOfClass:[NSDictionary class]]) data = nil;
   NSString *at = data[@"access_token"];
-  if (![at isKindOfClass:[NSString class]] || at.length == 0) return @"";
+  if (code != 200 || ![at isKindOfClass:[NSString class]] || at.length == 0) {
+    // Say why: "invalid_grant" means the refresh_token was already spent (another
+    // process rotated it) and only a fresh login helps; code 0 means no answer at all.
+    NSString *err = [data[@"error"] isKindOfClass:[NSString class]] ? data[@"error"] : @"";
+    [self setRefreshDiag:code == 0 ? @"refresh: ไม่มีคำตอบจากเซิร์ฟเวอร์"
+                                   : [NSString stringWithFormat:@"refresh: HTTP %ld %@", (long)code, err]];
+    return @"";
+  }
 
   oauth[@"accessToken"] = at;
   if ([data[@"refresh_token"] isKindOfClass:[NSString class]]) oauth[@"refreshToken"] = data[@"refresh_token"];
   double expiresIn = [data[@"expires_in"] doubleValue];
   if (expiresIn <= 0) expiresIn = 3600;
   oauth[@"expiresAt"] = @((long long)(([[NSDate date] timeIntervalSince1970] + expiresIn) * 1000.0));
-  blob[@"claudeAiOauth"] = oauth;
 
-  NSData *blobData = [NSJSONSerialization dataWithJSONObject:blob options:0 error:nil];
-  NSString *blobStr = [[NSString alloc] initWithData:blobData encoding:NSUTF8StringEncoding];
-  NSTask *write = [[NSTask alloc] init];
-  write.launchPath = @"/usr/bin/security";
-  write.arguments = @[@"add-generic-password", @"-U", @"-s", @"Claude Code-credentials",
-                      @"-a", NSUserName(), @"-w", blobStr];
-  write.standardOutput = [NSPipe pipe];
-  write.standardError = [NSPipe pipe];
-  @try { [write launch]; [write waitUntilExit]; } @catch (NSException *e) {}
+  // The server has now rotated the refresh_token: from here the old pair is dead, so the
+  // new one must be saved somewhere before anything else can fail.
+  BOOL ownSaved = [self saveOwnCredentials:oauth];
+
+  NSMutableDictionary *blob = [[self keychainBlob] mutableCopy];
+  BOOL ccSaved = NO;
+  if (blob) { // never write a blob built from nothing: it would drop Claude Code's other fields
+    blob[@"claudeAiOauth"] = oauth;
+    NSData *blobData = [NSJSONSerialization dataWithJSONObject:blob options:0 error:nil];
+    NSString *blobStr = blobData ? [[NSString alloc] initWithData:blobData encoding:NSUTF8StringEncoding] : nil;
+    if (blobStr) {
+      int st = -1;
+      [self runSecurity:@[@"add-generic-password", @"-U", @"-s", @"Claude Code-credentials",
+                          @"-a", NSUserName(), @"-w", blobStr] status:&st];
+      ccSaved = (st == 0);
+    }
+  }
+  if (!ownSaved && !ccSaved) {
+    [self setRefreshDiag:@"refresh สำเร็จแต่บันทึก token ไม่ได้ทั้งสองที่"];
+  } else {
+    [self setRefreshDiag:nil];
+  }
   return at;
 }
 
@@ -800,7 +887,7 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
     } else {
       dispatch_async(dispatch_get_main_queue(), ^{
         self.claudeAPIConnected = NO;
-        [self noteClaudeFailure:@"ไม่มี token ที่ใช้ได้ (หมดอายุหรือยังไม่ล็อกอิน) — รัน  claude auth login"
+        [self noteClaudeFailure:[self withRefreshDiag:@"ไม่มี token ที่ใช้ได้ (หมดอายุหรือยังไม่ล็อกอิน) — รัน  claude auth login"]
                      retryAfter:0];
         [self fallBackToWebUsage];
       });
@@ -1043,7 +1130,8 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
       self.claudeAPIConnected = NO;
-      [self noteClaudeFailure:reason retryAfter:0];
+      // Evaluated here, after the refresh attempt above has recorded why it failed.
+      [self noteClaudeFailure:[self withRefreshDiag:reason] retryAfter:0];
       [self fallBackToWebUsage];
     });
   });
