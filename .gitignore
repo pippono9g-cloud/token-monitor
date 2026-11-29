@@ -10,3 +10,6 @@ Stop TokenMonitor.command
 tools/morning-brief/.env
 *.env
 .env
+
+# built app (lives on Desktop; rebuild with mac/build-mac-app.sh)
+TokenMonitor.app/
