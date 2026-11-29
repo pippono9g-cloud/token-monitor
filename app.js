@@ -98,7 +98,7 @@ function saveMirror() {
 }
 
 function calculateCost(entry) {
-  return ((entry.input + entry.output) / 1_000_000) * entry.price;
+  return Math.max(0, ((entry.input + entry.output) / 1_000_000) * entry.price);
 }
 
 function getTimeParts(value) {
@@ -272,6 +272,21 @@ window.importClaudeUsage = importClaudeUsage;
 window.reportClaudeSyncError = (message) => setClaudeSyncStatus(message, true);
 
 async function syncClaudeUsage() {
+  const apiKey = anthropicKey.value.trim();
+
+  if (apiKey) {
+    const usageWindow = getUsageWindow();
+    setClaudeSyncStatus("Syncing Claude usage...");
+
+    if (window.webkit?.messageHandlers?.claudeUsage) {
+      window.webkit.messageHandlers.claudeUsage.postMessage({ apiKey, ...usageWindow });
+      return;
+    }
+
+    await syncClaudeUsageFromBrowser(apiKey, usageWindow);
+    return;
+  }
+
   if (window.webkit?.messageHandlers?.claudeAppUsage) {
     setClaudeSyncStatus("Reading Claude Desktop usage...");
     setRefreshBusy(true);
@@ -284,24 +299,10 @@ async function syncClaudeUsage() {
     return;
   }
 
-  const apiKey = anthropicKey.value.trim();
-  if (!apiKey) {
-    mirror.updatedAt = new Date().toISOString();
-    localStorage.setItem(mirrorKey, JSON.stringify(mirror));
-    render();
-    setClaudeSyncStatus("Refreshed mirrored Claude values.");
-    return;
-  }
-
-  const usageWindow = getUsageWindow();
-  setClaudeSyncStatus("Syncing Claude usage...");
-
-  if (window.webkit?.messageHandlers?.claudeUsage) {
-    window.webkit.messageHandlers.claudeUsage.postMessage({ apiKey, ...usageWindow });
-    return;
-  }
-
-  await syncClaudeUsageFromBrowser(apiKey, usageWindow);
+  mirror.updatedAt = new Date().toISOString();
+  localStorage.setItem(mirrorKey, JSON.stringify(mirror));
+  render();
+  setClaudeSyncStatus("Refreshed mirrored Claude values.");
 }
 
 function applyClaudeAppUsage(usage) {
@@ -327,6 +328,7 @@ function applyClaudeAppUsage(usage) {
 window.applyClaudeAppUsage = applyClaudeAppUsage;
 
 function formatTokenShort(n) {
+  n = Math.max(0, Number(n) || 0);
   if (!n) return "0";
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
   if (n >= 1_000) return Math.round(n / 1_000) + "K";
@@ -459,8 +461,8 @@ function render() {
   const totalTokens = entries.reduce((sum, entry) => sum + entry.input + entry.output, 0);
   const totalCost = entries.reduce((sum, entry) => sum + calculateCost(entry), 0);
 
-  totalTokensEl.textContent = formatter.format(totalTokens);
-  totalCostEl.textContent = currency.format(totalCost);
+  totalTokensEl.textContent = formatter.format(Math.max(0, totalTokens));
+  totalCostEl.textContent = currency.format(Math.max(0, totalCost));
   entryCountEl.textContent = formatter.format(entries.length);
   emptyState.hidden = entries.length > 0;
   lastUpdatedEl.textContent = formatLastUpdated();
@@ -478,11 +480,11 @@ function render() {
           </div>
           <div class="entry-stat">
             <span>Input</span>
-            <strong>${formatter.format(entry.input)}</strong>
+            <strong>${formatter.format(Math.max(0, entry.input))}</strong>
           </div>
           <div class="entry-stat">
             <span>Output</span>
-            <strong>${formatter.format(entry.output)}</strong>
+            <strong>${formatter.format(Math.max(0, entry.output))}</strong>
           </div>
           <div class="entry-stat">
             <span>Cost</span>

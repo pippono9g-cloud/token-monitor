@@ -2,6 +2,15 @@
 #import <WebKit/WebKit.h>
 #import <ServiceManagement/ServiceManagement.h>
 
+// Where the token handed to a fetch came from. A rejection needs to know this to
+// pick what to try next: a pasted token can fall through to the keychain login,
+// a keychain token can be refreshed, and a just-refreshed one has nowhere left to go.
+typedef NS_ENUM(NSInteger, ClaudeTokenSource) {
+  ClaudeTokenSourcePasted,
+  ClaudeTokenSourceKeychain,
+  ClaudeTokenSourceRefreshed,
+};
+
 @interface AppDelegate : NSObject <NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler, NSMenuDelegate>
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NSStatusItem *statusItem;
@@ -10,6 +19,20 @@
 @property(nonatomic, strong) NSWindow *claudeLoginWindow;
 @property(nonatomic, assign) BOOL claudeWebViewPendingRead;
 @property(nonatomic, assign) BOOL claudeAPIConnected;
+// YES when the numbers on screen came from the claude.ai web reader, not the API.
+@property(nonatomic, assign) BOOL claudeWebConnected;
+// Last failure reason, shown in the menu so the dot isn't the only signal.
+@property(nonatomic, copy) NSString *claudeStatusMessage;
+// YES once the server has rejected the pasted token. It is then skipped for the rest
+// of this run so the app stops spending a doomed round-trip on it every cycle.
+// Cleared only when the user edits the token from the menu.
+@property(nonatomic, assign) BOOL pastedTokenRejected;
+// Consecutive Claude failures, and the earliest time the next attempt may run.
+@property(nonatomic, assign) NSInteger claudeFailureStreak;
+@property(nonatomic, strong) NSDate *claudeRetryNotBefore;
+// YES only while servicing a Refresh the user asked for. The periodic timer never
+// opens the login window; only a user-initiated refresh may.
+@property(nonatomic, assign) BOOL claudeRefreshUserInitiated;
 @property(nonatomic, assign) BOOL codexLogConnected;
 @property(nonatomic, assign) BOOL hasUsage;
 @property(nonatomic, assign) double sessionPercent;
@@ -24,9 +47,35 @@
 @property(nonatomic, assign) NSInteger codexTotalTokens;
 @property(nonatomic, assign) NSInteger codexLastTokens;
 @property(nonatomic, assign) BOOL codexHasRateLimits;
+// Whether each window actually reported a number. A missing window is not 0% —
+// it is "unknown", and the two must not look the same on screen.
+@property(nonatomic, assign) BOOL codexHasSession;
+@property(nonatomic, assign) BOOL codexHasWeekly;
+// Age of the newest Codex event. The desktop app writes no usage logs at all, so
+// this quietly grows once someone stops using the CLI — worth saying out loud.
+@property(nonatomic, assign) NSInteger codexAgeSeconds;
+// When the Claude side last actually received fresh numbers (API or web reader).
+// nil until the first success. A failed refresh leaves sessionPercent/weeklyPercent
+// holding whatever they were last set to — this is the only thing that tells apart
+// "current" from "stale but still on screen looking exactly the same".
+@property(nonatomic, strong) NSDate *claudeLastSuccessAt;
 @end
 
 @implementation AppDelegate
+
+// Codex usage is only ever as fresh as the newest CLI rollout log. The Codex desktop
+// app writes none, so a user who switched to it sees numbers frozen at their last CLI
+// run with nothing on screen admitting it. Past a day, say how old the data is.
+- (void)addCodexStaleNoteToMenu:(NSMenu *)menu {
+  if (self.codexAgeSeconds < 24 * 60 * 60) return;
+  NSInteger days = self.codexAgeSeconds / (24 * 60 * 60);
+  NSString *note = [NSString stringWithFormat:@"    ข้อมูลเก่า %ld วัน — Codex CLI ไม่ได้เขียนล็อกใหม่", (long)days];
+  NSMenuItem *item = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
+  item.attributedTitle = [[NSAttributedString alloc] initWithString:note
+      attributes:@{NSFontAttributeName: [NSFont menuFontOfSize:[NSFont smallSystemFontSize]],
+                   NSForegroundColorAttributeName: [NSColor secondaryLabelColor]}];
+  item.enabled = NO;
+}
 
 - (NSAttributedString *)statusTitleWithLabel:(NSString *)label connected:(BOOL)connected {
   NSColor *dotColor = connected ? [NSColor systemGreenColor] : [NSColor systemRedColor];
@@ -38,6 +87,64 @@
                    NSForegroundColorAttributeName: dotColor,
                    NSBaselineOffsetAttributeName: @(menuFontSize * 0.15)}]];
   return attr;
+}
+
+// ── Claude fetch backoff ────────────────────────────────────────────────────
+// The usage endpoint is polled every 3 minutes. Without backoff a stale login
+// keeps hammering it — an expired token produced ~480 failed calls a day until
+// the endpoint started answering 429. Each consecutive failure doubles the wait:
+// 3, 6, 12, 24, 48 min, capped at 60.
+static const NSTimeInterval kClaudeBaseInterval = 3 * 60;
+static const NSTimeInterval kClaudeMaxBackoff = 60 * 60;
+// Past this age, cached Claude numbers stop being drawn as if they were live. Wide
+// enough to absorb a couple of ordinary poll misses, tight enough that a real outage
+// (an expired token whose refresh keeps failing, say) is visible within the hour —
+// this exact case sat unflagged for 2.7 days because nothing but a red dot buried in
+// the dropdown ever changed, and the icon kept confidently drawing the last-known %.
+static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
+
+- (void)noteClaudeFailure:(NSString *)message retryAfter:(NSTimeInterval)retryAfter {
+  self.claudeFailureStreak += 1;
+  NSTimeInterval wait = kClaudeBaseInterval * pow(2.0, MIN(self.claudeFailureStreak - 1, 5));
+  if (retryAfter > wait) wait = retryAfter;
+  if (wait > kClaudeMaxBackoff) wait = kClaudeMaxBackoff;
+  self.claudeRetryNotBefore = [NSDate dateWithTimeIntervalSinceNow:wait];
+  [self reportClaudeSyncError:message];
+}
+
+- (void)noteClaudeSuccess {
+  self.claudeFailureStreak = 0;
+  self.claudeRetryNotBefore = nil;
+  self.claudeStatusMessage = nil;
+  self.claudeLastSuccessAt = [NSDate date];
+}
+
+// YES once the last successful Claude fetch is old enough that the numbers on
+// screen should no longer be presented as current.
+- (BOOL)claudeDataIsStale {
+  if (!self.claudeLastSuccessAt) return self.hasUsage; // stale placeholder data, never fetched
+  return -[self.claudeLastSuccessAt timeIntervalSinceNow] > kClaudeStaleThreshold;
+}
+
+- (NSString *)claudeDataAgeText {
+  if (!self.claudeLastSuccessAt) return @"ยังไม่เคยดึงข้อมูลสำเร็จ";
+  NSInteger seconds = (NSInteger)-[self.claudeLastSuccessAt timeIntervalSinceNow];
+  if (seconds < 3600) return [NSString stringWithFormat:@"ค่าล่าสุดเมื่อ %ld นาทีก่อน", (long)(seconds / 60)];
+  if (seconds < 86400) return [NSString stringWithFormat:@"ค่าล่าสุดเมื่อ %.1f ชั่วโมงก่อน", seconds / 3600.0];
+  return [NSString stringWithFormat:@"ค่าล่าสุดเมื่อ %ld วันก่อน", (long)(seconds / 86400)];
+}
+
+// YES when a failure streak is still cooling down. A user-initiated Refresh
+// ignores the cooldown; the timer respects it.
+- (BOOL)claudeFetchIsCoolingDown {
+  return self.claudeRetryNotBefore != nil &&
+         [self.claudeRetryNotBefore timeIntervalSinceNow] > 0;
+}
+
+- (NSString *)claudeCooldownSuffix {
+  if (![self claudeFetchIsCoolingDown]) return @"";
+  NSInteger mins = (NSInteger)ceil([self.claudeRetryNotBefore timeIntervalSinceNow] / 60.0);
+  return [NSString stringWithFormat:@" · ลองใหม่ใน %ld นาที", (long)mins];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -109,14 +216,13 @@
   }
   if (self.codexHasUsage) {
     if (self.codexHasRateLimits) {
-      NSString *s = [NSString stringWithFormat:@"Codex 5h   %.0f%%   ·  %@",
-                     self.codexSessionPercent,
-                     self.codexSessionResetText.length ? self.codexSessionResetText : @"Reset in 00:00"];
-      NSString *w = [NSString stringWithFormat:@"Codex 7d   %.0f%%   ·  Reset %@",
-                     self.codexWeeklyPercent,
-                     self.codexWeeklyResetText.length ? self.codexWeeklyResetText : @"—"];
+      NSString *s = [NSString stringWithFormat:@"Codex 5h   %.0f%%   ·  %@", self.codexSessionPercent,
+             self.codexSessionResetText.length ? self.codexSessionResetText : @"Reset in 00:00"];
+      NSString *w = [NSString stringWithFormat:@"Codex 7d   %.0f%%   ·  Reset %@", self.codexWeeklyPercent,
+             self.codexWeeklyResetText.length ? self.codexWeeklyResetText : @"—"];
       [menu addItemWithTitle:s action:nil keyEquivalent:@""].enabled = NO;
       [menu addItemWithTitle:w action:nil keyEquivalent:@""].enabled = NO;
+      [self addCodexStaleNoteToMenu:menu];
     } else {
       NSString *s = [NSString stringWithFormat:@"Codex last   %@ tokens",
                      [self formatTokenCount:self.codexLastTokens]];
@@ -133,8 +239,40 @@
   [menu addItem:[NSMenuItem separatorItem]];
 
   // ── Connection status (small colored dot) ──
+  // The label names the source the numbers actually came from: the API when it
+  // answered, the claude.ai web reader when it was the fallback that worked.
+  NSString *claudeLabel = self.claudeWebConnected && !self.claudeAPIConnected ? @"Claude web" : @"Claude API";
+  BOOL claudeConnected = self.claudeAPIConnected || self.claudeWebConnected;
   NSMenuItem *claudeApiItem = [menu addItemWithTitle:@"" action:@selector(setOAuthTokenFromMenu:) keyEquivalent:@""];
-  claudeApiItem.attributedTitle = [self statusTitleWithLabel:@"Claude API" connected:self.claudeAPIConnected];
+  claudeApiItem.attributedTitle = [self statusTitleWithLabel:claudeLabel connected:claudeConnected];
+
+  // A red dot alone doesn't say whether the token expired, the network failed,
+  // or the endpoint rate-limited — so spell it out. A dead pasted token gets said
+  // out loud too even though the dot is green: the keychain is quietly covering for
+  // it, and the user is the only one who can clear the stale paste for good.
+  NSString *detail = nil;
+  if (!claudeConnected && self.claudeStatusMessage.length) {
+    detail = [self.claudeStatusMessage stringByAppendingString:[self claudeCooldownSuffix]];
+  } else if (self.pastedTokenRejected) {
+    detail = @"token ที่วางไว้ใช้ไม่ผ่าน — กำลังใช้ keychain แทน (คลิกเพื่อล้างช่อง)";
+  }
+  if (detail) {
+    NSMenuItem *reason = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
+    reason.attributedTitle = [[NSAttributedString alloc] initWithString:[@"    " stringByAppendingString:detail]
+        attributes:@{NSFontAttributeName: [NSFont menuFontOfSize:[NSFont smallSystemFontSize]],
+                     NSForegroundColorAttributeName: [NSColor secondaryLabelColor]}];
+    reason.enabled = NO;
+  }
+  // Spell out how old the numbers are whenever they're stale — this is what the
+  // icon's "?C" is warning about, and it stays here even after the dot goes red
+  // (the dot alone was too easy to miss for 2.7 days last time).
+  if (self.hasUsage && [self claudeDataIsStale]) {
+    NSMenuItem *age = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
+    age.attributedTitle = [[NSAttributedString alloc] initWithString:[@"    " stringByAppendingString:[self claudeDataAgeText]]
+        attributes:@{NSFontAttributeName: [NSFont menuFontOfSize:[NSFont smallSystemFontSize]],
+                     NSForegroundColorAttributeName: [NSColor secondaryLabelColor]}];
+    age.enabled = NO;
+  }
 
   NSMenuItem *codexLogItem = [menu addItemWithTitle:@"" action:@selector(refreshFromMenu:) keyEquivalent:@""];
   codexLogItem.attributedTitle = [self statusTitleWithLabel:@"Codex logs" connected:self.codexLogConnected];
@@ -155,7 +293,10 @@
 }
 
 - (void)refreshFromMenu:(id)sender {
-  [self readClaudeDesktopUsage];
+  // An explicit Refresh clears any cooldown and may open the login window.
+  self.claudeFailureStreak = 0;
+  self.claudeRetryNotBefore = nil;
+  [self readClaudeDesktopUsageUserInitiated:YES];
   [self readCodexUsageFromLogs];
 }
 
@@ -277,16 +418,28 @@
 }
 
 // Periodic auto-refresh: Codex always; Claude only through the API token path so a
-// missing login can't pop the web-login window every cycle.
+// missing login can't pop the web-login window every cycle. Skipped entirely while
+// a failure streak is cooling down.
 - (void)autoRefreshUsage {
   [self readCodexUsageFromLogs];
+  if ([self claudeFetchIsCoolingDown]) return;
+  self.claudeRefreshUserInitiated = NO;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-    NSString *token = [self freshOAuthToken];
-    if (token.length > 0) [self fetchUsageWithToken:token];
+    ClaudeTokenSource source = ClaudeTokenSourceKeychain;
+    NSString *token = [self freshOAuthTokenWithSource:&source];
+    if (token.length > 0) {
+      [self fetchUsageWithToken:token source:source];
+    } else {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [self noteClaudeFailure:@"ไม่มี token ที่ใช้ได้ (หมดอายุหรือยังไม่ล็อกอิน) — รัน  claude auth login"
+                     retryAfter:0];
+      });
+    }
   });
 }
 
 - (NSString *)formatTokenCount:(NSInteger)tokens {
+  tokens = MAX((NSInteger)0, tokens);
   if (tokens >= 1000000) return [NSString stringWithFormat:@"%.1fM", tokens / 1000000.0];
   if (tokens >= 1000)    return [NSString stringWithFormat:@"%.0fK", tokens / 1000.0];
   return [NSString stringWithFormat:@"%ld", (long)tokens];
@@ -324,8 +477,21 @@
        "rl=payload.get('rate_limits') or {}\n"
        "primary_raw=rl.get('primary')\n"
        "secondary_raw=rl.get('secondary')\n"
-       "primary=primary_raw or {}\n"
-       "secondary=secondary_raw or {}\n"
+       // Which bucket is which is decided by window_minutes, never by position.
+       // Codex used to send primary=5h + secondary=7d; from CLI 0.144 it sends a
+       // single primary=7d and no secondary. Trusting the position put a 7-day
+       // number in the 5-hour row and pinned the 7-day row to a permanent 0%.
+       "def bucket_kind(b):\n"
+       "    if not b: return None\n"
+       "    w=b.get('window_minutes')\n"
+       "    if not w: return None\n"
+       "    return 'session' if w<=360 else 'weekly'\n"
+       "primary={}\n"
+       "secondary={}\n"
+       "for b in (primary_raw, secondary_raw):\n"
+       "    k=bucket_kind(b)\n"
+       "    if k=='session' and not primary: primary=b\n"
+       "    elif k=='weekly' and not secondary: secondary=b\n"
        "info=payload.get('info') or {}\n"
        "ttu=info.get('total_token_usage') or {}\n"
        "ltu=info.get('last_token_usage') or {}\n"
@@ -338,18 +504,28 @@
        "    h=seconds//3600\n"
        "    m=(seconds-h*3600)//60\n"
        "    return f'Reset in {h:02d}:{m:02d}'\n"
+       // A window whose resets_at has already passed says nothing about current
+       // usage — the counter rolled over while nobody was reading. Report that as
+       // "no data" rather than 0%: 0% claims the quota is untouched, which is a
+       // different (and possibly wrong) statement.
        "session_resets_at=primary.get('resets_at')\n"
-       "session_pct=float(primary.get('used_percent') or 0)\n"
-       "if session_resets_at and float(session_resets_at)<time.time():\n"
-       "    session_pct=0.0\n"
+       "has_session=bool(primary) and not (session_resets_at and float(session_resets_at)<time.time())\n"
+       "session_pct=float(primary.get('used_percent') or 0) if has_session else 0.0\n"
+       "if not has_session: session_resets_at=None\n"
        "weekly_resets_at=secondary.get('resets_at')\n"
-       "weekly_pct=float(secondary.get('used_percent') or 0)\n"
-       "if weekly_resets_at and float(weekly_resets_at)<time.time():\n"
-       "    weekly_pct=0.0\n"
-       "    weekly_resets_at=None\n"
+       "has_weekly=bool(secondary) and not (weekly_resets_at and float(weekly_resets_at)<time.time())\n"
+       "weekly_pct=float(secondary.get('used_percent') or 0) if has_weekly else 0.0\n"
+       "if not has_weekly: weekly_resets_at=None\n"
+       "try:\n"
+       "    age=time.time()-datetime.datetime.strptime(ts,'%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=datetime.timezone.utc).timestamp()\n"
+       "except Exception:\n"
+       "    age=0\n"
        "out={\n"
        "  'sessionPercent': session_pct,\n"
        "  'weeklyPercent': weekly_pct,\n"
+       "  'hasSession': has_session,\n"
+       "  'hasWeekly': has_weekly,\n"
+       "  'ageSeconds': int(max(0,age)),\n"
        "  'sessionReset': reset_in(session_resets_at),\n"
        "  'weeklyReset': weekday_time(weekly_resets_at),\n"
        "  'planType': (rl.get('plan_type') or 'codex').title(),\n"
@@ -399,6 +575,9 @@
       self.codexTotalTokens = [usage[@"totalTokens"] integerValue];
       self.codexLastTokens = [usage[@"lastTokens"] integerValue];
       self.codexHasRateLimits = [usage[@"hasRateLimits"] boolValue];
+      self.codexHasSession = [usage[@"hasSession"] boolValue];
+      self.codexHasWeekly = [usage[@"hasWeekly"] boolValue];
+      self.codexAgeSeconds = [usage[@"ageSeconds"] integerValue];
       self.codexLogConnected = YES;
       [self updateStatusIconWithClaudeSession:self.sessionPercent
                                  claudeWeekly:self.weeklyPercent
@@ -470,11 +649,6 @@
   return [o isKindOfClass:[NSDictionary class]] ? o : nil;
 }
 
-- (NSString *)oauthTokenFromKeychain {
-  NSString *t = [self claudeCredentials][@"accessToken"];
-  return [t isKindOfClass:[NSString class]] ? t : @"";
-}
-
 // Refreshes the access token via the OAuth refresh-token grant, then writes the rotated
 // credentials back to the keychain so Claude Code keeps working with the same token.
 // Returns the new access token, or @"" on failure. Background-only (blocks).
@@ -531,28 +705,54 @@
 
 // Background-only: returns a fresh access token, refreshing (and writing back to the keychain)
 // when the token is within 5 minutes of expiry. Falls back to a pasted token.
-- (NSString *)freshOAuthToken {
-  NSDictionary *creds = [self claudeCredentials];
-  if (creds) {
-    double expMs = [creds[@"expiresAt"] doubleValue];
-    double nowMs = [[NSDate date] timeIntervalSince1970] * 1000.0;
-    if (expMs > 0 && (expMs - nowMs) < 5 * 60 * 1000) {
-      NSString *refreshed = [self refreshAccessTokenWritingBack];
-      if (refreshed.length > 0) return refreshed;
-    }
-    NSString *t = creds[@"accessToken"];
-    if ([t isKindOfClass:[NSString class]] && [t length] > 0) return t;
-  }
+// A token the user pasted by hand (claude setup-token). Explicit, so it is tried first
+// — but only until the server rejects it; after that it is dead weight for this run.
+- (NSString *)pastedOAuthToken {
+  if (self.pastedTokenRejected) return @"";
   NSString *t = [[NSUserDefaults standardUserDefaults] stringForKey:@"claudeOAuthToken"];
   return [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
 }
 
-// Fast, main-thread-safe check used for the menu title (no refresh).
-- (NSString *)oauthToken {
-  NSString *kc = [self oauthTokenFromKeychain];
-  if (kc.length > 0) return kc;
-  NSString *t = [[NSUserDefaults standardUserDefaults] stringForKey:@"claudeOAuthToken"];
-  return [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+// Background-only (may block on the keychain and on a refresh round-trip): the token
+// from the Claude Code login, refreshed and written back when within 5 minutes of
+// expiry. @"" when there is no usable keychain login.
+- (NSString *)keychainOAuthToken {
+  NSDictionary *creds = [self claudeCredentials];
+  if (!creds) return @"";
+  double expMs = [creds[@"expiresAt"] doubleValue];
+  double nowMs = [[NSDate date] timeIntervalSince1970] * 1000.0;
+  if (expMs > 0 && (expMs - nowMs) < 5 * 60 * 1000) {
+    NSString *refreshed = [self refreshAccessTokenWritingBack];
+    if (refreshed.length > 0) return refreshed;
+    // Our refresh_token may have lost a race with another process (e.g. the
+    // claude CLI) that rotated it first — its write already landed in the
+    // keychain. Re-read once before declaring failure.
+    NSDictionary *retryCreds = [self claudeCredentials];
+    double retryExpMs = [retryCreds[@"expiresAt"] doubleValue];
+    if (retryExpMs - nowMs >= 5 * 60 * 1000) {
+      NSString *t = retryCreds[@"accessToken"];
+      if ([t isKindOfClass:[NSString class]] && t.length > 0) return t;
+    }
+    return @"";
+  }
+  NSString *t = creds[@"accessToken"];
+  return ([t isKindOfClass:[NSString class]] && [t length] > 0) ? t : @"";
+}
+
+// Background-only: returns a usable access token, or @"" when there is none, and
+// reports through outSource where it came from so a rejection can fall through to
+// the next candidate. Preference is pasted-then-keychain, but preference is all it
+// is: neither source may shadow the other permanently. Getting this wrong in either
+// direction has already cost a red dot once — a stale keychain login used to hide a
+// pasted token, then a stale pasted token hid a perfectly good keychain login.
+- (NSString *)freshOAuthTokenWithSource:(ClaudeTokenSource *)outSource {
+  NSString *pasted = [self pastedOAuthToken];
+  if (pasted.length > 0) {
+    if (outSource) *outSource = ClaudeTokenSourcePasted;
+    return pasted;
+  }
+  if (outSource) *outSource = ClaudeTokenSourceKeychain;
+  return [self keychainOAuthToken];
 }
 
 - (void)setOAuthTokenFromMenu:(id)sender {
@@ -561,7 +761,10 @@
   alert.informativeText = @"แนะนำ: ติดตั้ง Claude Code แล้วรัน  claude auth login  ใน Terminal\nแอปจะอ่าน token สดจาก keychain ให้เองอัตโนมัติ (auto-refresh ไม่หมดอายุ)\n\nหรือถ้าต้องการใส่ token เอง ให้รัน  claude setup-token  แล้ววางด้านล่าง\n(หมายเหตุ: setup-token อาจขาด scope user:profile ทำให้ดู usage ไม่ได้)\n\nเว้นว่าง = ใช้วิธีอ่านจากหน้าเว็บ";
   NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 380, 24)];
   field.placeholderString = @"sk-ant-oat01-…";
-  field.stringValue = [self oauthToken];
+  // Prefill only with what the user pasted before — never with the keychain token.
+  // Showing it would put a live credential on screen, and re-saving it would freeze
+  // a copy into UserDefaults that no longer auto-refreshes.
+  field.stringValue = [self pastedOAuthToken];
   alert.accessoryView = field;
   [alert addButtonWithTitle:@"บันทึก"];
   [alert addButtonWithTitle:@"ยกเลิก"];
@@ -573,24 +776,56 @@
     } else {
       [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"claudeOAuthToken"];
     }
-    [self readClaudeDesktopUsage];
+    // The user just set a token by hand — treat the retry as theirs, cooldown and all,
+    // and give the pasted slot another chance now that its contents changed.
+    self.claudeFailureStreak = 0;
+    self.claudeRetryNotBefore = nil;
+    self.pastedTokenRejected = NO;
+    [self readClaudeDesktopUsageUserInitiated:YES];
   }
 }
 
 - (void)readClaudeDesktopUsage {
+  [self readClaudeDesktopUsageUserInitiated:NO];
+}
+
+- (void)readClaudeDesktopUsageUserInitiated:(BOOL)userInitiated {
+  self.claudeRefreshUserInitiated = userInitiated;
   // Resolve (and possibly refresh) the OAuth token off the main thread.
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-    NSString *token = [self freshOAuthToken];
+    ClaudeTokenSource source = ClaudeTokenSourceKeychain;
+    NSString *token = [self freshOAuthTokenWithSource:&source];
     if (token.length > 0) {
-      [self fetchUsageWithToken:token];
+      [self fetchUsageWithToken:token source:source];
     } else {
-      dispatch_async(dispatch_get_main_queue(), ^{ [self readClaudeDesktopWebUsage]; });
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.claudeAPIConnected = NO;
+        [self noteClaudeFailure:@"ไม่มี token ที่ใช้ได้ (หมดอายุหรือยังไม่ล็อกอิน) — รัน  claude auth login"
+                     retryAfter:0];
+        [self fallBackToWebUsage];
+      });
     }
   });
 }
 
+// The web reader is a last resort: it drives a WKWebView whose cookie jar is the
+// app's own (not Safari's or Chrome's), so it only works if the user logged in
+// inside this app's window. Run it only for a refresh the user asked for —
+// otherwise the timer would open the login window every 3 minutes.
+//
+// Every caller reports its own failure with noteClaudeFailure *before* reaching
+// here — this used to also call noteClaudeFailure on the not-user-initiated path,
+// which silently doubled the failure streak (and overwrote the specific reason
+// with a generic one) on every single cycle, escalating backoff twice as fast as
+// intended and hiding the real diagnostic behind a vaguer message.
+- (void)fallBackToWebUsage {
+  if (!self.claudeRefreshUserInitiated) return;
+  [self readClaudeDesktopWebUsage];
+}
+
 - (void)readClaudeDesktopWebUsage {
   self.claudeAPIConnected = NO;
+  self.claudeWebConnected = NO;
   if (!self.claudeWebView) {
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
@@ -610,8 +845,10 @@
       [urlStr containsString:@"/sign-in"] || [urlStr containsString:@"/signup"] ||
       [urlStr isEqualToString:@"https://claude.ai/"] || [urlStr isEqualToString:@"https://claude.ai"];
   if (isLoginPage) {
+    self.claudeWebViewPendingRead = NO;
     [self showClaudeLoginWindow];
-    [self reportClaudeSyncError:@"Log in to Claude in the window that opened, then click Refresh."];
+    [self noteClaudeFailure:@"ต้องล็อกอิน claude.ai ในหน้าต่างของแอป (คุกกี้ของเบราว์เซอร์ใช้ร่วมกันไม่ได้)"
+                 retryAfter:0];
     return;
   }
 
@@ -633,6 +870,8 @@
       NSDictionary *usage = [self parseClaudeUsageFromText:text];
       if (usage) {
         self.claudeWebViewPendingRead = NO;
+        self.claudeWebConnected = YES;
+        [self noteClaudeSuccess];
         [self.claudeLoginWindow orderOut:nil];
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:usage options:0 error:nil];
         NSString *json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
@@ -640,18 +879,22 @@
         [self.webView evaluateJavaScript:script completionHandler:^(id r, NSError *e) {
           if (!e) [self refreshStatusItem];
         }];
-      } else {
+      } else if (attempt + 1 < (NSInteger)delays.count) {
         [self scheduleClaudeExtractWithRetry:attempt + 1];
-        if (attempt >= (NSInteger)delays.count - 2) {
-          [self showClaudeLoginWindow];
-          [self reportClaudeSyncError:@"Could not read usage values. Make sure the Usage page loaded, then click Refresh."];
-        }
+      } else {
+        // Every retry is spent — stop, back off, and say why.
+        self.claudeWebViewPendingRead = NO;
+        [self showClaudeLoginWindow];
+        [self noteClaudeFailure:@"อ่านค่าจากหน้า claude.ai ไม่ได้ — ล็อกอินในหน้าต่างนี้แล้วกด Refresh"
+                     retryAfter:0];
       }
     }];
   });
 }
 
 - (void)showClaudeLoginWindow {
+  // Never steal focus on a background poll — only when the user asked to refresh.
+  if (!self.claudeRefreshUserInitiated) return;
   if (!self.claudeLoginWindow) {
     self.claudeLoginWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 960, 700)
                                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
@@ -665,37 +908,6 @@
   }
   [NSApp activateIgnoringOtherApps:YES];
   [self.claudeLoginWindow makeKeyAndOrderFront:nil];
-}
-
-- (void)extractClaudeUsageFromWebView {
-  self.claudeWebViewPendingRead = NO;
-  NSString *js = @"document.body ? document.body.innerText : ''";
-  [self.claudeWebView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
-    if (error || ![result isKindOfClass:[NSString class]]) {
-      [self reportClaudeSyncError:@"Could not read Claude usage page."];
-      return;
-    }
-    NSString *text = (NSString *)result;
-    NSLog(@"[TokenMonitor] claude.ai page text (first 800 chars):\n%@",
-          text.length > 800 ? [text substringToIndex:800] : text);
-    NSDictionary *usage = [self parseClaudeUsageFromText:text];
-    if (!usage) {
-      [self showClaudeLoginWindow];
-      [self reportClaudeSyncError:@"Could not read usage values. Log in and make sure the Usage page loaded, then click Refresh."];
-      return;
-    }
-    [self.claudeLoginWindow orderOut:nil];
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:usage options:0 error:nil];
-    NSString *json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-    NSString *script = [NSString stringWithFormat:@"window.applyClaudeAppUsage(%@);", json];
-    [self.webView evaluateJavaScript:script completionHandler:^(id r, NSError *e) {
-      if (e) {
-        [self reportClaudeSyncError:[NSString stringWithFormat:@"Could not apply Claude usage: %@", e.localizedDescription]];
-      } else {
-        [self refreshStatusItem];
-      }
-    }];
-  }];
 }
 
 - (NSDictionary *)parseClaudeUsageFromText:(NSString *)text {
@@ -808,11 +1020,36 @@
   return [NSString stringWithFormat:@"Reset in %02ld:%02ld", (long)hours, (long)minutes];
 }
 
-- (void)fetchUsageWithToken:(NSString *)token {
-  [self fetchUsageWithToken:token allowRefresh:YES];
+// The server has turned down the token we just used. Move to the next candidate:
+// pasted → keychain → refreshed → give up (web reader). `reason` is what the user
+// sees if nothing is left. Safe to call from any thread.
+- (void)claudeTokenRejectedFromSource:(ClaudeTokenSource)source reason:(NSString *)reason {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *next = @"";
+    ClaudeTokenSource nextSource = ClaudeTokenSourceKeychain;
+    if (source == ClaudeTokenSourcePasted) {
+      // Retire the pasted token for this run so the next cycle goes straight to
+      // the keychain instead of paying for this rejection again every 3 minutes.
+      self.pastedTokenRejected = YES;
+      next = [self keychainOAuthToken];
+      nextSource = ClaudeTokenSourceKeychain;
+    } else if (source == ClaudeTokenSourceKeychain) {
+      next = [self refreshAccessTokenWritingBack];
+      nextSource = ClaudeTokenSourceRefreshed;
+    }
+    if (next.length > 0) {
+      [self fetchUsageWithToken:next source:nextSource];
+      return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self.claudeAPIConnected = NO;
+      [self noteClaudeFailure:reason retryAfter:0];
+      [self fallBackToWebUsage];
+    });
+  });
 }
 
-- (void)fetchUsageWithToken:(NSString *)token allowRefresh:(BOOL)allowRefresh {
+- (void)fetchUsageWithToken:(NSString *)token source:(ClaudeTokenSource)source {
   NSURL *url = [NSURL URLWithString:@"https://api.anthropic.com/api/oauth/usage"];
   NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
   req.HTTPMethod = @"GET";
@@ -823,30 +1060,46 @@
 
   NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
     NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-    if (error || http.statusCode == 401 || http.statusCode == 403) {
-      // 401/403 = token rejected. Try one refresh+retry before falling back to the web reader.
-      if ((http.statusCode == 401 || http.statusCode == 403) && allowRefresh) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-          NSString *refreshed = [self refreshAccessTokenWritingBack];
-          if (refreshed.length > 0) {
-            [self fetchUsageWithToken:refreshed allowRefresh:NO];
-          } else {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self readClaudeDesktopWebUsage]; });
-          }
-        });
-        return;
-      }
-      dispatch_async(dispatch_get_main_queue(), ^{ [self readClaudeDesktopWebUsage]; });
+    if (error) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.claudeAPIConnected = NO;
+        [self noteClaudeFailure:[NSString stringWithFormat:@"เชื่อมต่อ API ไม่ได้: %@",
+                                 error.localizedDescription ?: @"unknown error"]
+                     retryAfter:0];
+      });
+      return;
+    }
+    if (http.statusCode == 401 || http.statusCode == 403) {
+      // 401/403 = this token is rejected. Walk to the next candidate before giving up.
+      [self claudeTokenRejectedFromSource:source
+                                   reason:@"Token หมดอายุและ refresh ไม่สำเร็จ — รัน  claude auth login"];
       return;
     }
     if (http.statusCode == 429) {
-      self.claudeAPIConnected = NO;
-      [self reportClaudeSyncError:@"API ถูก rate-limit ชั่วคราว จะลองใหม่รอบถัดไป"];
+      // A 429 is per-token, not per-account: a dead pasted token gets throttled while
+      // the keychain login answers 200. So treat it as a rejection worth falling
+      // through on — and only back off once there is nothing better left to try.
+      if (source == ClaudeTokenSourcePasted) {
+        [self claudeTokenRejectedFromSource:source reason:@"API ถูก rate-limit ชั่วคราว"];
+        return;
+      }
+      // Honour Retry-After when the server sends one; otherwise plain backoff.
+      NSString *ra = [http valueForHTTPHeaderField:@"retry-after"];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.claudeAPIConnected = NO;
+        [self noteClaudeFailure:@"API ถูก rate-limit ชั่วคราว" retryAfter:ra.doubleValue];
+      });
       return;
     }
     NSDictionary *j = [NSJSONSerialization JSONObjectWithData:(data ?: [NSData data]) options:0 error:nil];
     if (![j isKindOfClass:[NSDictionary class]]) {
-      dispatch_async(dispatch_get_main_queue(), ^{ [self readClaudeDesktopWebUsage]; });
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.claudeAPIConnected = NO;
+        [self noteClaudeFailure:[NSString stringWithFormat:@"API ตอบกลับผิดรูปแบบ (HTTP %ld)",
+                                 (long)http.statusCode]
+                     retryAfter:0];
+        [self fallBackToWebUsage];
+      });
       return;
     }
 
@@ -865,6 +1118,8 @@
     NSString *json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
     dispatch_async(dispatch_get_main_queue(), ^{
       self.claudeAPIConnected = YES;
+      self.claudeWebConnected = NO;
+      [self noteClaudeSuccess];
       self.hasUsage = YES;
       self.sessionPercent = sessionPercent;
       self.weeklyPercent = weeklyPercent;
@@ -936,6 +1191,9 @@
 }
 
 - (void)reportClaudeSyncError:(NSString *)message {
+  // Keep the reason on the delegate too — the webView this posts into is headless,
+  // so the menu is the only place the user can actually read it.
+  self.claudeStatusMessage = message ?: @"Claude sync failed.";
   NSData *data = [NSJSONSerialization dataWithJSONObject:@[message ?: @"Claude sync failed."] options:0 error:nil];
   NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"[\"Claude sync failed.\"]";
   NSString *script = [NSString stringWithFormat:@"window.reportClaudeSyncError(%@[0]);", json];
@@ -1023,8 +1281,15 @@
   // Layout: S | xx%C  xx%X
   //         W | xx%C  xx%X
   NSString *lblS = @"S", *lblW = @"W";
-  NSString *cTop = [NSString stringWithFormat:@"%ld%%C", (long)cs];
-  NSString *cBot = [NSString stringWithFormat:@"%ld%%C", (long)cw];
+  // "?C" once the Claude numbers are stale (see kClaudeStaleThreshold) — this is the
+  // one indicator visible without opening the menu, and it used to not exist: a token
+  // stuck failing to refresh left the last-known % on screen for days looking exactly
+  // like a live reading, with only a dot inside the closed dropdown ever changing.
+  BOOL claudeStale = [self claudeDataIsStale];
+  NSString *cTop = claudeStale ? @"?C" : [NSString stringWithFormat:@"%ld%%C", (long)cs];
+  NSString *cBot = claudeStale ? @"?C" : [NSString stringWithFormat:@"%ld%%C", (long)cw];
+  // No number yet for that window (e.g. Codex never used) reads as 0%X, same as
+  // an actual zero reading — the user wants "not used" to show as 0, not a dash.
   NSString *xTop = [NSString stringWithFormat:@"%ld%%X", (long)xs];
   NSString *xBot = [NSString stringWithFormat:@"%ld%%X", (long)xw];
 
