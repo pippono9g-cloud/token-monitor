@@ -35,12 +35,21 @@ typedef NS_ENUM(NSInteger, ClaudeTokenSource) {
 // YES only while servicing a Refresh the user asked for. The periodic timer never
 // opens the login window; only a user-initiated refresh may.
 @property(nonatomic, assign) BOOL claudeRefreshUserInitiated;
+// The claude.ai web reader keeps its own clock, separate from the API's backoff: a dead
+// API login must not stop the page reader from running, and a logged-out page must not
+// be reloaded every 3 minutes. claudeWebReadUserInitiated is captured when a read
+// starts, because claudeRefreshUserInitiated is overwritten by every timer tick.
+@property(nonatomic, strong) NSDate *claudeWebRetryNotBefore;
+@property(nonatomic, strong) NSDate *claudeWebReadStartedAt;
+@property(nonatomic, assign) BOOL claudeWebReadUserInitiated;
 @property(nonatomic, assign) BOOL codexLogConnected;
 @property(nonatomic, assign) BOOL hasUsage;
 @property(nonatomic, assign) double sessionPercent;
 @property(nonatomic, assign) double weeklyPercent;
-@property(nonatomic, copy) NSString *sessionResetText;
-@property(nonatomic, copy) NSString *weeklyResetText;
+// Claude reset moments. Stored as dates so the countdown is worked out when shown —
+// a stored "Reset in HH:MM" string stayed frozen at its fetch-time value.
+@property(nonatomic, strong) NSDate *claudeSessionResetAt;
+@property(nonatomic, strong) NSDate *claudeWeeklyResetAt;
 @property(nonatomic, assign) BOOL codexHasUsage;
 @property(nonatomic, assign) double codexSessionPercent;
 @property(nonatomic, assign) double codexWeeklyPercent;
@@ -120,6 +129,39 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
   self.claudeStatusMessage = nil;
   self.claudeRefreshDiag = nil;
   self.claudeLastSuccessAt = [NSDate date];
+  self.claudeWebRetryNotBefore = nil;
+}
+
+// A page read worked. Unlike noteClaudeSuccess this leaves the API's failure streak and
+// backoff alone: the API login is still dead, and zeroing its backoff here would send a
+// doomed token refresh to the server on every poll for as long as the page reader works.
+- (void)noteClaudeWebSuccess {
+  self.claudeWebRetryNotBefore = nil;
+  self.claudeWebReadStartedAt = nil;
+  self.claudeStatusMessage = nil;
+  self.claudeLastSuccessAt = [NSDate date];
+}
+
+- (BOOL)claudeWebIsCoolingDown {
+  return self.claudeWebRetryNotBefore != nil &&
+         [self.claudeWebRetryNotBefore timeIntervalSinceNow] > 0;
+}
+
+// The page reader failed. A refresh the user asked for reports like any other Claude
+// failure. A silent poll must not escalate the API's backoff (the API has its own
+// streak) — it appends what the fallback hit to the API's reason, so the menu explains
+// both halves instead of showing only the first.
+- (void)noteClaudeWebFailure:(NSString *)message cooldown:(NSTimeInterval)cooldown {
+  self.claudeWebConnected = NO;
+  self.claudeWebReadStartedAt = nil;
+  self.claudeWebRetryNotBefore = [NSDate dateWithTimeIntervalSinceNow:cooldown];
+  if (self.claudeWebReadUserInitiated) {
+    [self noteClaudeFailure:message retryAfter:0];
+    return;
+  }
+  NSString *base = self.claudeStatusMessage ?: @"";
+  if ([base containsString:message]) return;
+  [self reportClaudeSyncError:base.length ? [NSString stringWithFormat:@"%@ · %@", base, message] : message];
 }
 
 // YES once the last successful Claude fetch is old enough that the numbers on
@@ -208,9 +250,9 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
   usageHeader.enabled = NO;
   if (self.hasUsage) {
     NSString *s = [NSString stringWithFormat:@"Claude 5h  %.0f%%   ·  %@", self.sessionPercent,
-                   self.sessionResetText.length ? self.sessionResetText : @"Reset in 00:00"];
+                   [self claudeSessionResetDisplay]];
     NSString *w = [NSString stringWithFormat:@"Claude 7d  %.0f%%   ·  Reset %@", self.weeklyPercent,
-                   self.weeklyResetText.length ? self.weeklyResetText : @"—"];
+                   [self claudeWeeklyResetDisplay]];
     [menu addItemWithTitle:s action:nil keyEquivalent:@""].enabled = NO;
     [menu addItemWithTitle:w action:nil keyEquivalent:@""].enabled = NO;
   }
@@ -401,6 +443,24 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
   [NSApp terminate:nil];
 }
 
+// A page load that never reaches didFinish (offline, DNS, timeout) used to leave the
+// read pending with nothing reported. -999 is just a newer load cancelling this one.
+- (void)claudeWebViewLoadFailed:(NSError *)error {
+  if (error.code == NSURLErrorCancelled || !self.claudeWebViewPendingRead) return;
+  self.claudeWebViewPendingRead = NO;
+  [self noteClaudeWebFailure:[NSString stringWithFormat:@"โหลดหน้า claude.ai ไม่ได้: %@",
+                              error.localizedDescription ?: @"unknown error"]
+                    cooldown:kClaudeBaseInterval];
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+  if (webView == self.claudeWebView) [self claudeWebViewLoadFailed:error];
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+  if (webView == self.claudeWebView) [self claudeWebViewLoadFailed:error];
+}
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
   if (webView == self.claudeWebView) {
     [self handleClaudeWebViewDidLoad];
@@ -420,13 +480,17 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
                                   repeats:YES];
 }
 
-// Periodic auto-refresh: Codex always; Claude only through the API token path so a
-// missing login can't pop the web-login window every cycle. Skipped entirely while
-// a failure streak is cooling down.
+// Periodic auto-refresh: Codex always; Claude through the API token path, and when the
+// API is failing or sitting out a backoff, through the claude.ai page reader — silently,
+// never opening the login window. Before this the timer had no fallback at all: a dead
+// API login left the numbers frozen until someone pressed Refresh by hand.
 - (void)autoRefreshUsage {
   [self readCodexUsageFromLogs];
-  if ([self claudeFetchIsCoolingDown]) return;
   self.claudeRefreshUserInitiated = NO;
+  if ([self claudeFetchIsCoolingDown]) {
+    if (!self.claudeAPIConnected) [self fallBackToWebUsage];
+    return;
+  }
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     ClaudeTokenSource source = ClaudeTokenSourceKeychain;
     NSString *token = [self freshOAuthTokenWithSource:&source];
@@ -434,8 +498,10 @@ static const NSTimeInterval kClaudeStaleThreshold = 15 * 60;
       [self fetchUsageWithToken:token source:source];
     } else {
       dispatch_async(dispatch_get_main_queue(), ^{
+        self.claudeAPIConnected = NO;
         [self noteClaudeFailure:[self withRefreshDiag:@"ไม่มี token ที่ใช้ได้ (หมดอายุหรือยังไม่ล็อกอิน) — รัน  claude auth login"]
                      retryAfter:0];
+        [self fallBackToWebUsage];
       });
     }
   });
@@ -895,10 +961,11 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
   });
 }
 
-// The web reader is a last resort: it drives a WKWebView whose cookie jar is the
-// app's own (not Safari's or Chrome's), so it only works if the user logged in
-// inside this app's window. Run it only for a refresh the user asked for —
-// otherwise the timer would open the login window every 3 minutes.
+// The web reader is the fallback when the API path is dead: it drives a WKWebView whose
+// cookie jar is the app's own (not Safari's or Chrome's), so it only works if the user
+// logged in inside this app's window. A refresh the user asked for may open that login
+// window; the timer reads silently and backs off for a while when the page says "log in",
+// so it neither steals focus nor reloads a logged-out page every 3 minutes.
 //
 // Every caller reports its own failure with noteClaudeFailure *before* reaching
 // here — this used to also call noteClaudeFailure on the not-user-initiated path,
@@ -906,13 +973,19 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
 // with a generic one) on every single cycle, escalating backoff twice as fast as
 // intended and hiding the real diagnostic behind a vaguer message.
 - (void)fallBackToWebUsage {
-  if (!self.claudeRefreshUserInitiated) return;
-  [self readClaudeDesktopWebUsage];
+  BOOL user = self.claudeRefreshUserInitiated;
+  if (!user) {
+    if ([self claudeWebIsCoolingDown]) return;
+    // One read at a time: a poll must not cancel a load that is still rendering.
+    if (self.claudeWebReadStartedAt && -[self.claudeWebReadStartedAt timeIntervalSinceNow] < 60) return;
+  }
+  [self readClaudeDesktopWebUsageUserInitiated:user];
 }
 
-- (void)readClaudeDesktopWebUsage {
+- (void)readClaudeDesktopWebUsageUserInitiated:(BOOL)userInitiated {
   self.claudeAPIConnected = NO;
-  self.claudeWebConnected = NO;
+  self.claudeWebReadUserInitiated = userInitiated;
+  self.claudeWebReadStartedAt = [NSDate date];
   if (!self.claudeWebView) {
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
@@ -934,8 +1007,8 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
   if (isLoginPage) {
     self.claudeWebViewPendingRead = NO;
     [self showClaudeLoginWindow];
-    [self noteClaudeFailure:@"ต้องล็อกอิน claude.ai ในหน้าต่างของแอป (คุกกี้ของเบราว์เซอร์ใช้ร่วมกันไม่ได้)"
-                 retryAfter:0];
+    [self noteClaudeWebFailure:@"ต้องล็อกอิน claude.ai ในหน้าต่างของแอป (คุกกี้ของเบราว์เซอร์ใช้ร่วมกันไม่ได้)"
+                      cooldown:30 * 60];
     return;
   }
 
@@ -950,15 +1023,11 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
   double delay = [delays[attempt] doubleValue];
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     if (!self.claudeWebViewPendingRead && attempt == 0) return;
-    NSString *js = @"document.body ? document.body.innerText : ''";
-    [self.claudeWebView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
-      if (error || ![result isKindOfClass:[NSString class]]) return;
-      NSString *text = (NSString *)result;
-      NSDictionary *usage = [self parseClaudeUsageFromText:text];
+    void (^finish)(NSDictionary *) = ^(NSDictionary *usage) {
       if (usage) {
         self.claudeWebViewPendingRead = NO;
         self.claudeWebConnected = YES;
-        [self noteClaudeSuccess];
+        [self noteClaudeWebSuccess];
         [self.claudeLoginWindow orderOut:nil];
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:usage options:0 error:nil];
         NSString *json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
@@ -972,16 +1041,37 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
         // Every retry is spent — stop, back off, and say why.
         self.claudeWebViewPendingRead = NO;
         [self showClaudeLoginWindow];
-        [self noteClaudeFailure:@"อ่านค่าจากหน้า claude.ai ไม่ได้ — ล็อกอินในหน้าต่างนี้แล้วกด Refresh"
-                     retryAfter:0];
+        [self noteClaudeWebFailure:@"อ่านค่าจากหน้า claude.ai ไม่ได้ — ล็อกอินในหน้าต่างนี้แล้วกด Refresh"
+                          cooldown:10 * 60];
       }
+    };
+    // The usage page's own JSON carries exact resets_at times; its visible wording does not.
+    NSString *apiJS =
+        @"const get = async p => { const r = await fetch(p); if (!r.ok) throw new Error(r.status); return r.json(); };"
+         "let org = (document.cookie.match(/(?:^|; )lastActiveOrg=([^;]+)/) || [])[1];"
+         "if (!org) { const all = await get('/api/organizations');"
+         "  org = (all.find(o => (o.capabilities || []).includes('chat')) || all[0]).uuid; }"
+         "return JSON.stringify(await get('/api/organizations/' + org + '/usage'));";
+    [self.claudeWebView callAsyncJavaScript:apiJS arguments:nil inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError *error) {
+      NSData *data = [result isKindOfClass:[NSString class]] ? [result dataUsingEncoding:NSUTF8StringEncoding] : nil;
+      NSDictionary *j = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+      if ([j isKindOfClass:[NSDictionary class]] &&
+          ([j[@"five_hour"] isKindOfClass:[NSDictionary class]] || [j[@"seven_day"] isKindOfClass:[NSDictionary class]])) {
+        finish([self applyClaudeUsageJSON:j]);
+        return;
+      }
+      [self.claudeWebView evaluateJavaScript:@"document.body ? document.body.innerText : ''" completionHandler:^(id text, NSError *textError) {
+        // A JS error is just another failed attempt: returning here would leave the
+        // read pending forever with no retry and no reported failure.
+        finish((!textError && [text isKindOfClass:[NSString class]]) ? [self parseClaudeUsageFromText:text] : nil);
+      }];
     }];
   });
 }
 
 - (void)showClaudeLoginWindow {
   // Never steal focus on a background poll — only when the user asked to refresh.
-  if (!self.claudeRefreshUserInitiated) return;
+  if (!self.claudeWebReadUserInitiated) return;
   if (!self.claudeLoginWindow) {
     self.claudeLoginWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 960, 700)
                                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
@@ -1014,26 +1104,33 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
 
   NSInteger sessionPercent = [[text substringWithRange:[matches[0] rangeAtIndex:1]] integerValue];
   NSInteger weeklyPercent = [[text substringWithRange:[matches[1] rangeAtIndex:1]] integerValue];
-  NSString *weeklyReset = @"Fri 12:59 AM";
-  NSString *sessionReset = @"";
+  self.claudeSessionResetAt = nil;
+  self.claudeWeeklyResetAt = nil;
 
   // "Resets in 3 hr 36 min" or "Resets in 45 min" or "Resets in 2 hr"
-  NSRegularExpression *sessionResetRegex = [NSRegularExpression regularExpressionWithPattern:@"Resets in (\\d+(?:\\s+hr(?:\\s+\\d+\\s+min)?)?(?:\\s*\\d+\\s+min)?)" options:0 error:nil];
-  NSTextCheckingResult *sessionResetMatch = [sessionResetRegex firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
-  if (sessionResetMatch && sessionResetMatch.numberOfRanges > 1) {
-    NSString *countdown = [[text substringWithRange:[sessionResetMatch rangeAtIndex:1]] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    sessionReset = [self resetInStringFromCountdownText:countdown];
+  NSRegularExpression *inRe = [NSRegularExpression regularExpressionWithPattern:@"Resets in (?:(\\d+)\\s*hr)?\\s*(?:(\\d+)\\s*min)?" options:0 error:nil];
+  NSTextCheckingResult *in = [inRe firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+  if (in) {
+    NSInteger h = [in rangeAtIndex:1].length ? [[text substringWithRange:[in rangeAtIndex:1]] integerValue] : 0;
+    NSInteger m = [in rangeAtIndex:2].length ? [[text substringWithRange:[in rangeAtIndex:2]] integerValue] : 0;
+    if (h || m) self.claudeSessionResetAt = [NSDate dateWithTimeIntervalSinceNow:h * 3600 + m * 60];
   }
 
   // "Resets Fri 12:59 AM"
-  NSRegularExpression *resetRegex = [NSRegularExpression regularExpressionWithPattern:@"Resets\\s+([A-Za-z]{3}\\s+\\d{1,2}:\\d{2}\\s+[AP]M)" options:0 error:nil];
-  NSTextCheckingResult *resetMatch = [resetRegex firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
-  if (resetMatch && resetMatch.numberOfRanges > 1) {
-    weeklyReset = [text substringWithRange:[resetMatch rangeAtIndex:1]];
+  NSRegularExpression *atRe = [NSRegularExpression regularExpressionWithPattern:@"Resets\\s+(Sun|Mon|Tue|Wed|Thu|Fri|Sat)\\s+(\\d{1,2}):(\\d{2})\\s+([AP])M" options:0 error:nil];
+  NSTextCheckingResult *at = [atRe firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+  if (at) {
+    NSDateComponents *c = [[NSDateComponents alloc] init];
+    c.weekday = [@[@"Sun", @"Mon", @"Tue", @"Wed", @"Thu", @"Fri", @"Sat"] indexOfObject:[text substringWithRange:[at rangeAtIndex:1]]] + 1;
+    c.hour = [[text substringWithRange:[at rangeAtIndex:2]] integerValue] % 12 +
+             ([[text substringWithRange:[at rangeAtIndex:4]] isEqualToString:@"P"] ? 12 : 0);
+    c.minute = [[text substringWithRange:[at rangeAtIndex:3]] integerValue];
+    self.claudeWeeklyResetAt = [[NSCalendar currentCalendar] nextDateAfterDate:[NSDate date] matchingComponents:c options:NSCalendarMatchNextTime];
   }
 
   return @{@"sessionPercent": @(sessionPercent), @"weeklyPercent": @(weeklyPercent),
-           @"weeklyReset": weeklyReset, @"sessionReset": sessionReset};
+           @"weeklyReset": [self weekdayTimeStringFor:self.claudeWeeklyResetAt],
+           @"sessionReset": [self countdownStringTo:self.claudeSessionResetAt]};
 }
 
 
@@ -1056,55 +1153,35 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
 
 - (NSString *)weekdayTimeStringFor:(NSDate *)date {
   if (!date) return @"";
+  // The API reports e.g. 17:59:59.9 for an 18:00 reset — round to the minute.
+  date = [NSDate dateWithTimeIntervalSinceReferenceDate:round(date.timeIntervalSinceReferenceDate / 60) * 60];
   NSDateFormatter *f = [[NSDateFormatter alloc] init];
   f.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US"];
   f.dateFormat = @"EEE h:mm a";
   return [f stringFromDate:date];
 }
 
-- (NSString *)weekdayTimeStringFromCountdownText:(NSString *)text {
-  if (![text isKindOfClass:[NSString class]] || text.length == 0) return @"";
-  NSRegularExpression *hoursRe = [NSRegularExpression regularExpressionWithPattern:@"(\\d+)\\s*hr" options:0 error:nil];
-  NSRegularExpression *minsRe = [NSRegularExpression regularExpressionWithPattern:@"(\\d+)\\s*min" options:0 error:nil];
-  NSTextCheckingResult *hoursMatch = [hoursRe firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
-  NSTextCheckingResult *minsMatch = [minsRe firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
-  NSInteger hours = 0;
-  NSInteger minutes = 0;
-  if (hoursMatch && hoursMatch.numberOfRanges > 1) {
-    hours = [[text substringWithRange:[hoursMatch rangeAtIndex:1]] integerValue];
-  }
-  if (minsMatch && minsMatch.numberOfRanges > 1) {
-    minutes = [[text substringWithRange:[minsMatch rangeAtIndex:1]] integerValue];
-  }
-  if (hours == 0 && minutes == 0) return @"";
-  NSDate *date = [NSDate dateWithTimeIntervalSinceNow:(hours * 3600 + minutes * 60)];
-  return [self weekdayTimeStringFor:date];
+- (NSString *)claudeSessionResetDisplay {
+  return self.claudeSessionResetAt ? [self countdownStringTo:self.claudeSessionResetAt] : @"Reset —";
 }
 
-- (NSString *)resetInStringFromCountdownText:(NSString *)text {
-  if (![text isKindOfClass:[NSString class]] || text.length == 0) return @"";
-  if ([text hasPrefix:@"Reset in "]) return text;
-  NSRegularExpression *clockRe = [NSRegularExpression regularExpressionWithPattern:@"^(\\d{1,2}):(\\d{2})$" options:0 error:nil];
-  NSTextCheckingResult *clockMatch = [clockRe firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
-  if (clockMatch && clockMatch.numberOfRanges > 2) {
-    NSInteger hours = [[text substringWithRange:[clockMatch rangeAtIndex:1]] integerValue];
-    NSInteger minutes = [[text substringWithRange:[clockMatch rangeAtIndex:2]] integerValue];
-    return [NSString stringWithFormat:@"Reset in %02ld:%02ld", (long)hours, (long)minutes];
-  }
-  NSRegularExpression *hoursRe = [NSRegularExpression regularExpressionWithPattern:@"(\\d+)\\s*hr" options:0 error:nil];
-  NSRegularExpression *minsRe = [NSRegularExpression regularExpressionWithPattern:@"(\\d+)\\s*min" options:0 error:nil];
-  NSTextCheckingResult *hoursMatch = [hoursRe firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
-  NSTextCheckingResult *minsMatch = [minsRe firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
-  NSInteger hours = 0;
-  NSInteger minutes = 0;
-  if (hoursMatch && hoursMatch.numberOfRanges > 1) {
-    hours = [[text substringWithRange:[hoursMatch rangeAtIndex:1]] integerValue];
-  }
-  if (minsMatch && minsMatch.numberOfRanges > 1) {
-    minutes = [[text substringWithRange:[minsMatch rangeAtIndex:1]] integerValue];
-  }
-  if (hours == 0 && minutes == 0) return @"";
-  return [NSString stringWithFormat:@"Reset in %02ld:%02ld", (long)hours, (long)minutes];
+- (NSString *)claudeWeeklyResetDisplay {
+  return self.claudeWeeklyResetAt ? [self weekdayTimeStringFor:self.claudeWeeklyResetAt] : @"—";
+}
+
+// Shared by the OAuth API and the claude.ai page reader, which return the same shape.
+// Main thread only.
+- (NSDictionary *)applyClaudeUsageJSON:(NSDictionary *)j {
+  NSDictionary *five = [j[@"five_hour"] isKindOfClass:[NSDictionary class]] ? j[@"five_hour"] : nil;
+  NSDictionary *seven = [j[@"seven_day"] isKindOfClass:[NSDictionary class]] ? j[@"seven_day"] : nil;
+  self.claudeSessionResetAt = [self dateFromISOString:five[@"resets_at"]];
+  self.claudeWeeklyResetAt = [self dateFromISOString:seven[@"resets_at"]];
+  // utilization can be JSON null on an idle window.
+  double session = [five[@"utilization"] isKindOfClass:[NSNumber class]] ? [five[@"utilization"] doubleValue] : 0;
+  double weekly = [seven[@"utilization"] isKindOfClass:[NSNumber class]] ? [seven[@"utilization"] doubleValue] : 0;
+  return @{@"sessionPercent": @(session), @"weeklyPercent": @(weekly),
+           @"sessionReset": [self countdownStringTo:self.claudeSessionResetAt],
+           @"weeklyReset": [self weekdayTimeStringFor:self.claudeWeeklyResetAt]};
 }
 
 // The server has turned down the token we just used. Move to the next candidate:
@@ -1191,28 +1268,16 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
       return;
     }
 
-    NSDictionary *five = [j[@"five_hour"] isKindOfClass:[NSDictionary class]] ? j[@"five_hour"] : nil;
-    NSDictionary *seven = [j[@"seven_day"] isKindOfClass:[NSDictionary class]] ? j[@"seven_day"] : nil;
-    double sessionPercent = [five[@"utilization"] doubleValue];
-    double weeklyPercent = [seven[@"utilization"] doubleValue];
-    NSString *sessionReset = [self countdownStringTo:[self dateFromISOString:five[@"resets_at"]]];
-    NSString *weeklyReset = [self weekdayTimeStringFor:[self dateFromISOString:seven[@"resets_at"]]];
-
-    NSDictionary *usage = @{@"sessionPercent": @(sessionPercent),
-                            @"weeklyPercent": @(weeklyPercent),
-                            @"weeklyReset": weeklyReset.length ? weeklyReset : @"",
-                            @"sessionReset": sessionReset.length ? sessionReset : @""};
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:usage options:0 error:nil];
-    NSString *json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
     dispatch_async(dispatch_get_main_queue(), ^{
+      NSDictionary *usage = [self applyClaudeUsageJSON:j];
+      NSData *jsonData = [NSJSONSerialization dataWithJSONObject:usage options:0 error:nil];
+      NSString *json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
       self.claudeAPIConnected = YES;
       self.claudeWebConnected = NO;
       [self noteClaudeSuccess];
       self.hasUsage = YES;
-      self.sessionPercent = sessionPercent;
-      self.weeklyPercent = weeklyPercent;
-      self.sessionResetText = sessionReset.length ? sessionReset : self.sessionResetText;
-      self.weeklyResetText = weeklyReset.length ? weeklyReset : self.weeklyResetText;
+      self.sessionPercent = [usage[@"sessionPercent"] doubleValue];
+      self.weeklyPercent = [usage[@"weeklyPercent"] doubleValue];
       [self updateStatusIconWithClaudeSession:self.sessionPercent
                                  claudeWeekly:self.weeklyPercent
                                  codexSession:self.codexSessionPercent
@@ -1309,21 +1374,15 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
 
     double dailyPercent = [status[@"dailyPercent"] doubleValue];
     double weeklyPercent = [status[@"weeklyPercent"] doubleValue];
-    NSString *dailyReset = status[@"nextDailyReset"] ?: @"";
-    NSString *weeklyReset = status[@"nextWeeklyReset"] ?: @"";
 
     dispatch_async(dispatch_get_main_queue(), ^{
       [self updateStatusIconWithDailyPercent:dailyPercent weeklyPercent:weeklyPercent];
-      NSString *sessionResetDisplay = [self resetInStringFromCountdownText:dailyReset];
-      if (sessionResetDisplay.length == 0 && [dailyReset hasPrefix:@"Reset in "]) sessionResetDisplay = dailyReset;
-      if (sessionResetDisplay.length == 0 && self.sessionResetText.length > 0) sessionResetDisplay = self.sessionResetText;
-      if (sessionResetDisplay.length == 0) sessionResetDisplay = @"Reset in 00:00";
+      NSString *sessionResetDisplay = [self claudeSessionResetDisplay];
+      NSString *weeklyReset = [self claudeWeeklyResetDisplay];
       // Cache for the in-menu Usage section.
       self.hasUsage = YES;
       self.sessionPercent = dailyPercent;
       self.weeklyPercent = weeklyPercent;
-      self.sessionResetText = sessionResetDisplay;
-      self.weeklyResetText = weeklyReset;
       [self updateStatusIconWithClaudeSession:self.sessionPercent
                                  claudeWeekly:self.weeklyPercent
                                  codexSession:self.codexSessionPercent
@@ -1331,9 +1390,9 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
       if (self.codexHasRateLimits) {
         self.statusItem.button.toolTip = [NSString stringWithFormat:@"Claude 5h %.1f%% · %@\nClaude 7d %.1f%% · Reset %@\nCodex 5h %.1f%% · %@\nCodex 7d %.1f%% · Reset %@\n100%% = limit reached",
                                           self.sessionPercent,
-                                          sessionResetDisplay.length ? sessionResetDisplay : @"Reset in 00:00",
+                                          sessionResetDisplay,
                                           self.weeklyPercent,
-                                          weeklyReset.length ? weeklyReset : @"—",
+                                          weeklyReset,
                                           self.codexSessionPercent,
                                           self.codexSessionResetText.length ? self.codexSessionResetText : @"Reset in 00:00",
                                           self.codexWeeklyPercent,
@@ -1341,17 +1400,17 @@ static NSString *const kOwnCredService = @"TokenMonitor-claude-oauth";
       } else if (self.codexHasUsage) {
         self.statusItem.button.toolTip = [NSString stringWithFormat:@"Claude 5h %.1f%% · %@\nClaude 7d %.1f%% · Reset %@\nCodex last %@ · total %@",
                                           self.sessionPercent,
-                                          sessionResetDisplay.length ? sessionResetDisplay : @"Reset in 00:00",
+                                          sessionResetDisplay,
                                           self.weeklyPercent,
-                                          weeklyReset.length ? weeklyReset : @"—",
+                                          weeklyReset,
                                           [self formatTokenCount:self.codexLastTokens],
                                           [self formatTokenCount:self.codexTotalTokens]];
       } else {
         self.statusItem.button.toolTip = [NSString stringWithFormat:@"Claude 5h %.1f%% · %@\nClaude 7d %.1f%% · Reset %@",
                                           self.sessionPercent,
-                                          sessionResetDisplay.length ? sessionResetDisplay : @"Reset in 00:00",
+                                          sessionResetDisplay,
                                           self.weeklyPercent,
-                                          weeklyReset.length ? weeklyReset : @"—"];
+                                          weeklyReset];
       }
     });
   }];
